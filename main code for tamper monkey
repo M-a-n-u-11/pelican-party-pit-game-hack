@@ -1,0 +1,416 @@
+// ==UserScript==
+// @name         The Pit Jump Boost
+// @namespace    https://pelicanparty.games/
+// @version      1.1.0
+// @description  Local-player jump impulse multiplier for The Pit.
+// @match        https://bigbird.pelicontent.com/*
+// @run-at       document-start
+// @sandbox      raw
+// @grant        none
+// ==/UserScript==
+
+(() => {
+    "use strict";
+
+    const GAME_HOST = "bigbird.pelicontent.com";
+    const SETTINGS_KEY = "thePitJumpBoost.settings.v1";
+    const MAX_MULTIPLIER = 200;
+    const DEFAULTS = { enabled: false, multiplier: 2, left: null, top: null };
+
+    if (location.hostname !== GAME_HOST) return;
+
+    const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+    if (hash.get("game") !== "pit") return;
+
+    const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+    function readSettings() {
+        try {
+            const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
+            if (!saved || typeof saved !== "object") return { ...DEFAULTS };
+            return {
+                enabled: saved.enabled === true,
+                multiplier: Number.isFinite(Number(saved.multiplier))
+                    ? clamp(Number(saved.multiplier), 1, MAX_MULTIPLIER)
+                    : DEFAULTS.multiplier,
+                left: saved.left !== null && saved.left !== undefined && Number.isFinite(Number(saved.left))
+                    ? Number(saved.left)
+                    : null,
+                top: saved.top !== null && saved.top !== undefined && Number.isFinite(Number(saved.top))
+                    ? Number(saved.top)
+                    : null
+            };
+        } catch {
+            return { ...DEFAULTS };
+        }
+    }
+
+    let settings = readSettings();
+    let panelHost = null;
+    let enabledControl = null;
+    let statusNode = null;
+    let statusText = "Waiting for the local player";
+    let statusKind = "";
+    let localRecord = null;
+    let activeBody = null;
+    let mapSetHook = null;
+    const ownershipHooks = new Map();
+    const bodyHooks = new WeakMap();
+
+    function setStatus(message, kind) {
+        statusText = message;
+        statusKind = kind || "";
+        if (statusNode) {
+            statusNode.textContent = statusText;
+            statusNode.dataset.kind = statusKind;
+        }
+    }
+
+    function saveSettings() {
+        try {
+            localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+        } catch {
+            setStatus("Could not save settings in this frame", "error");
+        }
+    }
+
+    function runWithJumpImpulseMultiplier(operation, multiplier) {
+        const nativeMax = Math.max;
+        function scopedMax(...args) {
+            const value = Reflect.apply(nativeMax, Math, args);
+            if (args.length === 2 && args[0] === 0 && Number.isFinite(args[1])) {
+                const stack = new Error().stack || "";
+                if (stack.includes("#Rs")) return value * multiplier;
+            }
+            return value;
+        }
+
+        Math.max = scopedMax;
+        try {
+            return operation();
+        } finally {
+            if (Math.max === scopedMax) Math.max = nativeMax;
+        }
+    }
+
+    function restoreBodyHook(body) {
+        const hook = bodyHooks.get(body);
+        if (!hook) return;
+        for (const entry of hook.entries) {
+            if (body[entry.name] !== entry.wrapper) continue;
+            try {
+                if (entry.ownDescriptor) {
+                    Object.defineProperty(body, entry.name, entry.ownDescriptor);
+                } else {
+                    delete body[entry.name];
+                }
+            } catch {}
+        }
+        bodyHooks.delete(body);
+    }
+
+    function detachLocalBody() {
+        if (activeBody) restoreBodyHook(activeBody);
+        activeBody = null;
+    }
+
+    function attachLocalBody(body) {
+        if (!body || typeof body.za !== "function" || typeof body.Wa !== "function") {
+            setStatus("Local player found, but its jump hook is unavailable", "error");
+            return false;
+        }
+        if (activeBody === body && bodyHooks.has(body)) return true;
+        detachLocalBody();
+
+        const entries = [];
+        try {
+            for (const name of ["za", "Wa"]) {
+                const original = body[name];
+                const ownDescriptor = Object.getOwnPropertyDescriptor(body, name);
+                const wrapper = function (...args) {
+                    if (!settings.enabled || settings.multiplier <= 1) {
+                        return Reflect.apply(original, this, args);
+                    }
+                    return runWithJumpImpulseMultiplier(
+                        () => Reflect.apply(original, this, args),
+                        settings.multiplier
+                    );
+                };
+                Object.defineProperty(body, name, {
+                    configurable: true,
+                    enumerable: ownDescriptor ? ownDescriptor.enumerable : false,
+                    writable: true,
+                    value: wrapper
+                });
+                entries.push({ name, original, ownDescriptor, wrapper });
+            }
+        } catch {
+            for (const entry of entries.reverse()) {
+                try {
+                    if (entry.ownDescriptor) Object.defineProperty(body, entry.name, entry.ownDescriptor);
+                    else delete body[entry.name];
+                } catch {}
+            }
+            setStatus("Could not attach the local jump hook", "error");
+            return false;
+        }
+
+        bodyHooks.set(body, { entries });
+        activeBody = body;
+        setStatus("Local player jump hook ready", "ready");
+        return true;
+    }
+
+    function updateOwnedRecord(record, owned) {
+        if (owned) {
+            if (localRecord && localRecord !== record) detachLocalBody();
+            localRecord = record;
+            attachLocalBody(record.qo);
+        } else if (localRecord === record) {
+            localRecord = null;
+            detachLocalBody();
+            setStatus("Waiting for the local player", "");
+        }
+    }
+
+    function looksLikePlayerRecord(value) {
+        try {
+            if (!value || typeof value !== "object") return false;
+            const prototype = Object.getPrototypeOf(value);
+            if (!prototype) return false;
+            const bodyDescriptor = Object.getOwnPropertyDescriptor(prototype, "qo");
+            const ownerDescriptor = Object.getOwnPropertyDescriptor(prototype, "Bd");
+            const ownerMethod = Object.getOwnPropertyDescriptor(prototype, "Od");
+            if (!bodyDescriptor || typeof bodyDescriptor.get !== "function") return false;
+            if (!ownerDescriptor || typeof ownerDescriptor.get !== "function") return false;
+            if (!ownerMethod || typeof ownerMethod.value !== "function") return false;
+            if (typeof value.Bd !== "boolean") return false;
+            const body = value.qo;
+            return !!body && typeof body.za === "function" && typeof body.Wa === "function";
+        } catch {
+            return false;
+        }
+    }
+
+    function observePlayerOwnership(record) {
+        const prototype = Object.getPrototypeOf(record);
+        if (ownershipHooks.has(prototype)) {
+            if (record.Bd === true) updateOwnedRecord(record, true);
+            return true;
+        }
+
+        const descriptor = Object.getOwnPropertyDescriptor(prototype, "Od");
+        if (!descriptor || typeof descriptor.value !== "function" || !descriptor.configurable) return false;
+
+        const original = descriptor.value;
+        const wrapper = function (...args) {
+            const result = Reflect.apply(original, this, args);
+            let isOwned = false;
+            try {
+                isOwned = this.Bd === true;
+            } catch {}
+            updateOwnedRecord(this, isOwned);
+            return result;
+        };
+
+        try {
+            Object.defineProperty(prototype, "Od", { ...descriptor, value: wrapper });
+        } catch {
+            return false;
+        }
+        ownershipHooks.set(prototype, { descriptor, wrapper });
+        if (record.Bd === true) updateOwnedRecord(record, true);
+        return true;
+    }
+
+    function restoreMapSetHook() {
+        if (mapSetHook && Map.prototype.set === mapSetHook.wrapper) {
+            Map.prototype.set = mapSetHook.original;
+        }
+        mapSetHook = null;
+    }
+
+    function installPlayerRegistrationHook() {
+        const mapPrototype = Map.prototype;
+        const original = mapPrototype.set;
+        const wrapper = function (key, value) {
+            const result = Reflect.apply(original, this, [key, value]);
+            if (looksLikePlayerRecord(value) && observePlayerOwnership(value)) {
+                restoreMapSetHook();
+            }
+            return result;
+        };
+        mapSetHook = { original, wrapper };
+        mapPrototype.set = wrapper;
+    }
+
+    function renderPanel() {
+        if (panelHost || !document.body) return;
+
+        const host = document.createElement("div");
+        panelHost = host;
+        host.id = "the-pit-jump-boost-panel";
+        host.style.cssText = "position:fixed;z-index:2147483647;pointer-events:auto;";
+        const shadow = host.attachShadow({ mode: "open" });
+
+        const style = document.createElement("style");
+        style.textContent =
+            ":host{position:fixed;top:12px;right:12px;width:230px;color:#f5f7fa;font:13px/1.35 system-ui,Segoe UI,Arial,sans-serif}" +
+            "*{box-sizing:border-box}" +
+            ".panel{background:rgba(18,22,29,.96);border:1px solid #46505d;border-radius:9px;box-shadow:0 8px 24px #0008;overflow:hidden}" +
+            ".head{display:flex;align-items:center;justify-content:space-between;padding:9px 11px;background:#252d38;border-bottom:1px solid #46505d;cursor:move;touch-action:none;user-select:none}" +
+            ".title{font-weight:700}" +
+            ".key{font-size:11px;color:#c5cfda;background:#111720;border:1px solid #4b5765;border-radius:4px;padding:2px 5px}" +
+            ".body{padding:10px 11px 11px}" +
+            ".row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:7px 0}" +
+            ".switch{justify-content:flex-start}" +
+            "input[type=checkbox]{accent-color:#72d9a2;width:15px;height:15px;margin:0}" +
+            ".range{width:100%;accent-color:#72d9a2;margin:3px 0 2px}" +
+            "output{font-variant-numeric:tabular-nums;font-weight:700;color:#a6f0c7}" +
+            ".status{font-size:11px;color:#c5cfda;margin-top:8px;min-height:15px}" +
+            ".status[data-kind=ready]{color:#a6f0c7}" +
+            ".status[data-kind=error]{color:#ffadad}" +
+            ".hint{font-size:10px;color:#9ca8b6;margin-top:5px}";
+
+        const content = document.createElement("div");
+        content.innerHTML =
+            '<section class="panel" aria-label="The Pit jump boost settings">' +
+                '<header class="head" id="drag-handle">' +
+                    '<span class="title">The Pit - Jump Boost</span>' +
+                    '<span class="key">F6</span>' +
+                '</header>' +
+                '<div class="body">' +
+                    '<label class="row switch" for="enabled">' +
+                        '<span>Boost</span>' +
+                        '<input id="enabled" type="checkbox" aria-label="Enable jump boost">' +
+                    '</label>' +
+                    '<div class="row"><label for="multiplier">Jump multiplier</label><output id="value">2.0x</output></div>' +
+                    '<input id="multiplier" class="range" type="range" min="1" max="200" step="0.1" aria-label="Jump multiplier">' +
+                    '<div id="status" class="status" role="status"></div>' +
+                    '<div class="hint">1x-200x; F6 toggles the boost</div>' +
+                '</div>' +
+            '</section>';
+
+        shadow.append(style, content);
+
+        const enabledInput = shadow.getElementById("enabled");
+        enabledControl = enabledInput;
+        const multiplierInput = shadow.getElementById("multiplier");
+        const multiplierOutput = shadow.getElementById("value");
+        const handle = shadow.getElementById("drag-handle");
+        statusNode = shadow.getElementById("status");
+
+        function syncControls() {
+            enabledInput.checked = settings.enabled;
+            multiplierInput.value = String(settings.multiplier);
+            multiplierOutput.textContent = settings.multiplier.toFixed(1) + "x";
+            statusNode.textContent = statusText;
+            statusNode.dataset.kind = statusKind;
+        }
+
+        enabledInput.addEventListener("change", () => {
+            settings.enabled = enabledInput.checked;
+            saveSettings();
+            syncControls();
+        });
+
+        function updateMultiplier() {
+            settings.multiplier = clamp(Number(multiplierInput.value), 1, MAX_MULTIPLIER);
+            multiplierOutput.textContent = settings.multiplier.toFixed(1) + "x";
+            saveSettings();
+        }
+        multiplierInput.addEventListener("input", updateMultiplier);
+        multiplierInput.addEventListener("change", updateMultiplier);
+        syncControls();
+
+        if (settings.left !== null && settings.top !== null) {
+            const left = clamp(settings.left, 0, Math.max(0, innerWidth - 230));
+            const top = clamp(settings.top, 0, Math.max(0, innerHeight - 90));
+            host.style.left = left + "px";
+            host.style.top = top + "px";
+            host.style.right = "auto";
+        }
+
+        let drag = null;
+        handle.addEventListener("pointerdown", event => {
+            if (event.button !== 0) return;
+            const rect = host.getBoundingClientRect();
+            drag = {
+                pointerId: event.pointerId,
+                dx: event.clientX - rect.left,
+                dy: event.clientY - rect.top
+            };
+            try {
+                handle.setPointerCapture(event.pointerId);
+            } catch {}
+            event.preventDefault();
+            event.stopPropagation();
+        });
+
+        handle.addEventListener("pointermove", event => {
+            if (!drag || event.pointerId !== drag.pointerId) return;
+            const left = clamp(event.clientX - drag.dx, 0, Math.max(0, innerWidth - host.offsetWidth));
+            const top = clamp(event.clientY - drag.dy, 0, Math.max(0, innerHeight - host.offsetHeight));
+            host.style.left = left + "px";
+            host.style.top = top + "px";
+            host.style.right = "auto";
+            event.preventDefault();
+            event.stopPropagation();
+        });
+
+        const endDrag = event => {
+            if (!drag || event.pointerId !== drag.pointerId) return;
+            drag = null;
+            const rect = host.getBoundingClientRect();
+            settings.left = Math.round(rect.left);
+            settings.top = Math.round(rect.top);
+            saveSettings();
+            event.stopPropagation();
+        };
+        handle.addEventListener("pointerup", endDrag);
+        handle.addEventListener("pointercancel", endDrag);
+
+        for (const type of ["keydown", "keyup", "pointerdown", "pointerup", "pointermove", "mousedown", "mouseup", "mousemove", "click", "wheel", "touchstart", "touchend"]) {
+            shadow.addEventListener(type, event => event.stopPropagation(), { passive: false });
+        }
+
+        document.body.appendChild(host);
+    }
+
+    function isPanelEvent(event) {
+        try {
+            return event.composedPath().includes(panelHost);
+        } catch {
+            return false;
+        }
+    }
+
+    window.addEventListener("keydown", event => {
+        if (isPanelEvent(event) || event.code !== "F6" || event.repeat) return;
+        settings.enabled = !settings.enabled;
+        saveSettings();
+        if (enabledControl) enabledControl.checked = settings.enabled;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }, true);
+
+    function cleanup() {
+        restoreMapSetHook();
+        detachLocalBody();
+        for (const [prototype, hook] of ownershipHooks) {
+            if (prototype.Od === hook.wrapper) {
+                try {
+                    Object.defineProperty(prototype, "Od", hook.descriptor);
+                } catch {}
+            }
+        }
+        ownershipHooks.clear();
+    }
+
+    installPlayerRegistrationHook();
+    renderPanel();
+    if (!panelHost) {
+        document.addEventListener("DOMContentLoaded", renderPanel, { once: true });
+    }
+    window.addEventListener("pagehide", cleanup, { once: true });
+})();
